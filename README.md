@@ -129,7 +129,13 @@ BRP084 devices expose two useful read-only indoor-unit values:
 
 `is_cooling` and `is_heating` combine `is_working` with the configured mode.
 Outdoor `e_A005/p_01` is decoded using its DSIOT binary-step metadata as shared
-instantaneous outdoor-unit power in watts.
+instantaneous outdoor-unit power in watts. This is a library reading shared
+across heads, not the Home Assistant override's estimated power sensor. Avoid
+adding the same outdoor reading once per head.
+
+Once detected, a missing or malformed runtime, Delta-D or shared power reading
+returns `None` until the next valid full poll. An explicit zero is still a real
+reading. Acknowledging a command does not invalidate telemetry.
 
 The BRP084's dedicated Econo and Powerful controls are also exposed on the
 Home Assistant climate entity as the standard `eco` and `boost` presets.
@@ -140,18 +146,20 @@ unit's built-in mutual-exclusion behavior.
 
 This fork includes a development override of Home Assistant's built-in
 `daikin` integration under `custom_components/daikin`. It is based on Home
-Assistant 2026.8.3 and installs this fork's `master` branch as its `pydaikin`
-requirement.
+Assistant 2026.8.3 and installs a specific tested commit of this fork, pinned
+in [manifest.json](custom_components/daikin/manifest.json). The PyPI package,
+badges and upstream release workflow refer to the upstream library. Installing
+`pydaikin` from PyPI alone does not install this override.
 
-1. Merge and push these changes to the fork's `master` branch.
-2. In HACS, open **Integrations**, choose the three-dot menu, then
+1. In HACS, open **Integrations**, choose the three-dot menu, then
    **Custom repositories**. Add `https://github.com/jasonchuanet/pydaikin` as
    an **Integration** repository.
-3. Install **Daikin AC (BRP084 runtime telemetry)** and restart Home Assistant.
-4. Reload each Daikin device or restart once more if dependency installation
+2. Install **Daikin AC (BRP084 runtime telemetry)** and restart Home Assistant.
+3. Reload each Daikin device or restart once more if dependency installation
    occurred during startup.
-5. Inspect the climate entity's `hvac_action`: a unit configured for cooling or
-   heating now reports `idle` when `is_working` is false. The preset selector
+4. Inspect the climate entity's `hvac_action`: a unit configured for cooling or
+   heating reports `idle` for an explicit stop and no action for a missing
+   previously supported working flag. The preset selector
    offers **Eco** and **Boost** on BRP084 units. Compare the diagnostic **Indoor
    unit Delta-D command** sensor against Skyport while changing setpoint, fan
    speed and humidity conditions.
@@ -160,6 +168,20 @@ To return to the built-in integration, remove this custom repository from HACS,
 delete the custom integration when prompted, and restart Home Assistant. Existing
 Daikin config entries and entity IDs are reused because the domain remains
 `daikin`.
+
+For maintainers: land library changes first. In a separate commit, pin the
+full tested library SHA in the manifest and bump the override version. Test
+on Python 3.14 with Home Assistant 2026.8.3. To avoid importing the local
+checkout instead of the pinned library, run this from the repository root
+in a clean virtual environment:
+
+```sh
+req=$(python -c 'import json; print(json.load(open("custom_components/daikin/manifest.json"))["requirements"][0])')
+python -m pip install "homeassistant==2026.8.3" "$req"
+smoke=$(mktemp -d)
+cp -R custom_components tests/ha_override_smoke.py "$smoke/"
+(cd "$smoke" && python -m unittest -v ha_override_smoke)
+```
 
 ## Unsupported Devices
 

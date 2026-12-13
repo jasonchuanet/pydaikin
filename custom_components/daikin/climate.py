@@ -274,6 +274,11 @@ class DaikinClimate(DaikinEntity, ClimateEntity):
         """Return the current state."""
         ret = HA_STATE_TO_CURRENT_HVAC.get(self.hvac_mode)
         if self.device.support_working_status:
+            if (
+                ret in (HVACAction.COOLING, HVACAction.HEATING)
+                and self.device.is_working is None
+            ):
+                return None
             if ret == HVACAction.COOLING:
                 return (
                     HVACAction.COOLING if self.device.is_cooling else HVACAction.IDLE
