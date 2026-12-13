@@ -1,0 +1,30 @@
+name: Home Assistant override
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - name: Install Home Assistant and the manifest's pinned library
+        run: |
+          req=$(python -c 'import json; print(json.load(open("custom_components/daikin/manifest.json"))["requirements"][0])')
+          python -m pip install "homeassistant==2026.8.3" "$req"
+      - name: Test the override outside the checkout
+        run: |
+          smoke=$(mktemp -d)
+          cp -R custom_components tests/ha_override_smoke.py "$smoke/"
+          cd "$smoke"
+          python -m unittest -v ha_override_smoke
