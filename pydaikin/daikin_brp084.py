@@ -553,6 +553,7 @@ class DaikinBRP084(Appliance):
 
             # Optional feature toggles, vane position, capability flags and
             # outdoor sensors (each guarded - not all firmware exposes them).
+            self._extract_runtime_readings(response)
             self._extract_optional_readings(response)
 
             # Get energy data
@@ -586,14 +587,22 @@ class DaikinBRP084(Appliance):
             return None
 
     def _extract_runtime_readings(self, response: dict) -> None:
-        """Extract per-head runtime and load values."""
+        """Refresh telemetry on status polls, never on partial write acknowledgements."""
         # Per-head working state and indoor-unit Delta-D command. The indoor
         # p_02 flag is authoritative; the outdoor flag is retained as a
         # diagnostic corroborator because it can represent shared ODU state.
-        for key in ("working", "outdoor_working", "idu_delta_d_command"):
+        for key in (
+            "working",
+            "outdoor_working",
+            "idu_delta_d_command",
+            "instantaneous_power",
+        ):
             value = self._safe_dsiot_numeric(response, key)
             if value is not None:
                 self.values[key] = int(value) if value.is_integer() else value
+            elif key in self.values:
+                # Key presence records capability; None means unknown this poll.
+                self.values[key] = None
 
         indoor_working = self.values.get("working", invalidate=False)
         outdoor_working = self.values.get("outdoor_working", invalidate=False)
@@ -637,14 +646,12 @@ class DaikinBRP084(Appliance):
     def _extract_optional_readings(self, response, *, mode: Optional[str] = None):
         """Extract optional values that not all firmware/models expose.
 
-        Covers runtime/load values, the on/off feature toggles, the active-mode
+        Covers the on/off feature toggles, the active-mode
         vertical vane position, adapter capability/firmware info and outdoor
         unit readings. Each read is guarded individually so a missing container
         just leaves that value unset rather than failing the whole status update.
         A mode override decodes acknowledged vane writes while power is off.
         """
-        self._extract_runtime_readings(response)
-
         # On/off feature toggles (comfort/econo/outdoor_quiet/powerful).
         for key in self.POWER_TOGGLES:
             try:
@@ -694,13 +701,6 @@ class DaikinBRP084(Appliance):
             pass
 
         self._extract_compressor_readings(response)
-
-        # Shared outdoor-unit instantaneous input power. This DSIOT property
-        # uses binary-step metadata; on observed units md.st=0x11 converts raw
-        # 25 to 250 W. It is not a compressor temperature.
-        power = self._safe_dsiot_numeric(response, "instantaneous_power")
-        if power is not None:
-            self.values["instantaneous_power"] = power
 
         # Decoded model strings.
         for key, path_key in (

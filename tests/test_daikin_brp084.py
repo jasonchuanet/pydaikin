@@ -2613,6 +2613,52 @@ def mode_settings_response():
 
 
 @pytest.mark.asyncio
+async def test_runtime_poll_forgets_readings_but_not_support(mode_settings_response):
+    """Full polls distinguish missing readings, explicit zero, and unsupported fields."""
+    device = DaikinBRP084("127.0.0.1", session=MagicMock())
+    device._get_resource = AsyncMock(return_value=mode_settings_response)
+    await device.update_status()
+    assert not device.support_working_status
+    assert not device.support_idu_delta_d_command
+    assert not device.support_instantaneous_power_consumption
+
+    indoor = mode_settings_response["responses"][0]["pc"]["pch"][0]["pch"]
+    outdoor = _outdoor_response({"e_2006": {"p_01": "01"}, "e_A005": {"p_01": "19"}})
+    mode_settings_response["responses"].extend(outdoor["responses"])
+    working = {"pn": "p_02", "pv": "01", "md": {"pt": "b", "st": 1}}
+    delta = {"pn": "p_2A", "pv": "09", "md": {"pt": "b", "st": 1}}
+    runtime = {"pn": "e_3003", "pch": [working, delta]}
+    indoor.append(runtime)
+    flags, watts = outdoor["responses"][0]["pc"]["pch"][0]["pch"]
+    flags["pch"][0]["md"] = {"pt": "b", "st": 1}
+    watts["pch"][0]["md"] = {"pt": "b", "st": 0x11}
+    await device.update_status()
+    assert device.is_cooling
+    assert device.idu_delta_d_command == 9
+    assert device.instantaneous_power_consumption == 250
+
+    runtime["pch"] = []
+    flags["pch"][0]["pv"] = "00"
+    watts["pch"][0]["pv"] = "invalid"
+    await device.update_status()
+    assert device.support_working_status and device.is_working is None
+    assert not device.is_cooling
+    assert device.support_idu_delta_d_command and device.idu_delta_d_command is None
+    assert device.support_instantaneous_power_consumption
+    assert device.instantaneous_power_consumption is None
+    assert device.values["outdoor_working"] == 0
+
+    working["pv"] = delta["pv"] = watts["pch"][0]["pv"] = "00"
+    runtime["pch"] = [working, delta]
+    flags["pch"] = []
+    await device.update_status()
+    assert device.is_working is False
+    assert device.idu_delta_d_command == 0
+    assert device.instantaneous_power_consumption == 0
+    assert device.values["outdoor_working"] is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("power", ["00", "01"])
 async def test_mode_switch_restores_read_settings(
     brp084_writer, mode_settings_response, power
