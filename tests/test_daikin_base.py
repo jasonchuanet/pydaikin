@@ -1,12 +1,14 @@
 import asyncio
+import logging
 from unittest.mock import MagicMock
 
-from aiohttp.client_exceptions import ClientResponseError
+from aiohttp.client_exceptions import ClientConnectionError, ClientResponseError
 from aiohttp.web_exceptions import HTTPForbidden
 import pytest
 
 from pydaikin.daikin_base import Appliance
 from pydaikin.daikin_brp069 import DaikinBRP069
+from pydaikin.daikin_brp072c import DaikinBRP072C
 from pydaikin.response import parse_response
 
 from .test_init import client_session
@@ -563,6 +565,37 @@ async def test_get_resource_forbidden(aresponses, client_session):
         await device._get_resource('common/get_datetime')
 
 
+@pytest.mark.parametrize("status", [200, 202, 404])
+@pytest.mark.asyncio
+async def test_get_resource_logs_no_credentials(
+    aresponses, client_session, caplog, status
+):
+    """Key, password and uuid stay out of the debug log, the request does not."""
+    aresponses.add(
+        path_pattern="/common/register_terminal",
+        method_pattern="GET",
+        response=aresponses.Response(status=status, text="ret=OK"),
+    )
+    device = DaikinBRP072C(
+        "192.168.1.100", session=client_session, key="SECRETKEY", uuid="SECRETUUID"
+    )
+    params = {"key": "SECRETKEY", "pass": "SECRETPASS", "pow": "1"}
+
+    with caplog.at_level(logging.DEBUG, logger="pydaikin"):
+        await device._get_resource("common/register_terminal", params)
+
+    # Only pydaikin's own records: the test server's aiohttp.access log line
+    # contains the raw request URL by design.
+    text = "\n".join(
+        r.getMessage() for r in caplog.records if r.name.startswith("pydaikin")
+    )
+    assert (
+        "/common/register_terminal {'key': '****', 'pass': '****', 'pow': '1'}" in text
+    )
+    for secret in ("SECRETKEY", "SECRETPASS", "SECRETUUID"):
+        assert secret not in text
+
+
 @pytest.mark.asyncio
 async def test_update_status_default_resources():
     """update_status uses get_info_resources() when no resources given."""
@@ -734,3 +767,21 @@ def test_indirect_subclass_not_validated():
         pass
 
     assert GrandChild.INFO_RESOURCES == ["aircon/getinfo"]
+
+
+@pytest.mark.asyncio
+async def test_update_status_raises_the_failure_not_cancelled_error():
+    """When one resource fails, the others are cancelled; the caller must get
+    the real error, not the CancelledError of a cancelled sibling."""
+    device = Appliance("127.0.0.1", MagicMock())
+
+    async def get_resource(path, params=None):
+        if path == "fails":
+            raise ClientConnectionError("unit did not answer")
+        await asyncio.sleep(10)
+        return {}
+
+    device._get_resource = get_resource
+
+    with pytest.raises(ClientConnectionError):
+        await device.update_status(["slow", "fails"])

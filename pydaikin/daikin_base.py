@@ -3,13 +3,14 @@
 import asyncio
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
+import functools
 import logging
 import socket
 from ssl import SSLContext
 from typing import Optional, Self
 from urllib.parse import unquote
 
-from aiohttp import ClientSession, ClientTimeout
+from aiohttp import ClientSession, ClientTimeout, RequestInfo
 from aiohttp.client_exceptions import (
     ClientOSError,
     ClientResponseError,
@@ -36,6 +37,46 @@ _LOGGER = logging.getLogger(__name__)
 def _is_read(retry_state) -> bool:
     """Only reads are retried: a failed write may still have been applied."""
     return not retry_state.kwargs.get("strict", False)
+
+
+def _without_credentials(func):
+    """Re-raise ClientResponseError without the credentials of the request.
+
+    The query string carries the SkyFi password or the BRP072C key, and the
+    X-Daikin-uuid header authenticates BRP072C requests. Type, status,
+    message and response headers are kept.
+    """
+
+    @functools.wraps(func)
+    async def wrapper(self, *args, **kwargs):
+        try:
+            return await func(self, *args, **kwargs)
+        except ClientResponseError as err:
+            error = err
+        # Raised outside the except block: the original stays out of __context__
+        info = error.request_info
+        headers = info.headers.copy()
+        for name in self.headers:
+            headers.popall(name, None)
+        request_info = RequestInfo(
+            info.url.with_query(None),
+            info.method,
+            type(info.headers)(headers),
+            info.real_url.with_query(None),
+        )
+        # repr() shows the URL of each redirect: keep the history only without query
+        history = error.history
+        if any(response.url.query_string for response in history):
+            history = ()
+        raise type(error)(
+            request_info,
+            history,
+            status=error.status,
+            message=error.message,
+            headers=error.headers,
+        ).with_traceback(error.__traceback__)
+
+    return wrapper
 
 
 # pylint: disable-next=too-many-public-methods,too-many-instance-attributes
@@ -242,18 +283,20 @@ class Appliance(DaikinPowerMixin):
         ),
         before_sleep=before_sleep_log(_LOGGER, logging.DEBUG),
     )
+    @_without_credentials
     async def _do_get_resource(self, path: str, params: dict, *, strict: bool = False):
         """Make the actual http request with retry logic.
 
         ``strict`` marks a write: it is sent once, never retried, and a non-OK
         ``ret`` or HTTP 404 raises instead of returning an empty dict.
         """
+        # Never log credentials: "pass" (SkyFi), "key" and the X-Daikin-uuid
+        # header (BRP072C)
         _LOGGER.debug(
-            "Calling: %s/%s %s [%s]",
+            "Calling: %s/%s %s",
             self.base_url,
             path,
-            params if "pass" not in params else {**params, **{"pass": "****"}},
-            self.headers,
+            {k: "****" if k in ("pass", "key") else v for k, v in params.items()},
         )
 
         # cannot manage session on outer async with or this will close the session
@@ -274,16 +317,20 @@ class Appliance(DaikinPowerMixin):
                 timeout=self.HTTP_TIMEOUT,
             ) as response:
                 if response.status == 403:
-                    raise HTTPForbidden(reason=f"HTTP 403 Forbidden for {response.url}")
+                    raise HTTPForbidden(
+                        reason=f"HTTP 403 Forbidden for {response.url.with_query(None)}"
+                    )
                 # Airbase returns a 404 response on invalid urls but requires fallback
                 if response.status == 404 and not strict:
-                    _LOGGER.debug("HTTP 404 Not Found for %s", response.url)
+                    _LOGGER.debug(
+                        "HTTP 404 Not Found for %s", response.url.with_query(None)
+                    )
                     return {}  # return an empty dict to indicate successful connection but bad data
                 if response.status != 200:
                     _LOGGER.debug(
                         "Unexpected HTTP status code %s for %s",
                         response.status,
-                        response.url,
+                        response.url.with_query(None),
                     )
                 response.raise_for_status()
                 body = await response.text()
@@ -313,6 +360,9 @@ class Appliance(DaikinPowerMixin):
         except ExceptionGroup as eg:
             for exc in eg.exceptions:
                 _LOGGER.error("Exception in TaskGroup: %s", exc)
+            # The TaskGroup cancelled the other requests; reading their results
+            # below would raise CancelledError instead of the real failure.
+            raise eg.exceptions[0] from eg
 
         for resource, task in zip(resources, tasks):
             data = task.result()
@@ -321,6 +371,10 @@ class Appliance(DaikinPowerMixin):
             )
 
         self._register_energy_consumption_history()
+
+    async def enable_monitor_data(self) -> bool:
+        """Poll the unit's diagnostic data, if supported. Returns True if enabled."""
+        return False
 
     def get_info_resources(self):
         """Returns info_resources"""
@@ -532,8 +586,35 @@ class Appliance(DaikinPowerMixin):
 
     @property
     def outside_temperature(self) -> Optional[float]:
-        """Return current outside temperature."""
-        return self._parse_number('otemp')
+        """Return current outside temperature.
+
+        Some units only report it while running; their diagnostic data, when
+        available, still has it while they are off.
+        """
+        temperature = self._parse_number('otemp')
+        if temperature is None:
+            temperature = self._parse_number("mon_otemp")
+        return temperature
+
+    @property
+    def support_heat_exchanger_temperature(self) -> bool:
+        """Return True if the indoor heat exchanger temperature is reported."""
+        return "mon_hetemp" in self.values
+
+    @property
+    def heat_exchanger_temperature(self) -> Optional[float]:
+        """Return the indoor heat exchanger temperature."""
+        return self._parse_number("mon_hetemp")
+
+    @property
+    def support_fan_speed(self) -> bool:
+        """Return True if the indoor fan speed is reported."""
+        return "mon_fan" in self.values
+
+    @property
+    def fan_speed(self) -> Optional[float]:
+        """Return the indoor fan speed as reported by the unit (0 when stopped)."""
+        return self._parse_number("mon_fan")
 
     @property
     def inside_temperature(self) -> Optional[float]:

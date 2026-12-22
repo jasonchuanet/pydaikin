@@ -1,5 +1,6 @@
 "Factory to generate Pydaikin complete objects"
 
+import ipaddress
 import logging
 import re
 from typing import Optional, Tuple
@@ -120,11 +121,13 @@ class DaikinFactory:  # pylint: disable=too-few-public-methods
                 except DaikinException as err:
                     # The last-resort driver could not read any values at all.
                     # If discovery identifies a known unsupported fingerprint,
-                    # report it instead of the bare exception.
+                    # report it instead of the bare exception. Any other device
+                    # keeps the bare error, which callers may retry: a supported
+                    # adapter ends up here after a transient failure.
                     if not isinstance(obj, DaikinAirBase):
                         raise
                     discovery_info = get_discovery_info(device_ip)
-                    if discovery_info is None:
+                    if discovery_info is None or not is_unsupported(discovery_info):
                         raise
                     raise DaikinUnsupportedError(
                         self._unsupported_device_message(obj, device_id, discovery_info)
@@ -245,6 +248,18 @@ class DaikinFactory:  # pylint: disable=too-few-public-methods
     @staticmethod
     def _extract_ip_port(device_id: str) -> Tuple[str, Optional[int]]:
         """Extract IP and optional port from device_id string or lookup via discovery."""
+        # A configured IP address is used as is: discovery replies are not
+        # authenticated and must not redirect it (and the key) elsewhere
+        # (also IPv6 in URL brackets, e.g. "[2001:db8::1]")
+        host = device_id
+        if host.startswith('[') and host.endswith(']'):
+            host = host[1:-1]
+        try:
+            ipaddress.ip_address(host)
+            return device_id, None
+        except ValueError:
+            pass
+
         # Check if there's a port specified in the device_id
         port_match = re.match(r'^(.+):(\d+)$', device_id)
         if port_match:

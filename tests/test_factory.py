@@ -496,6 +496,53 @@ async def test_factory_unsupported_gpf_dgc_without_discovery_keeps_bare_error(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "discovery_info",
+    [
+        {"ip": "192.168.127.1", "type": "aircon", "ver": "4_2_303"},
+        {"ip": "192.168.127.1", "type": "GPF", "protocol": "DGC", "ver": "2_8_0"},
+    ],
+)
+async def test_factory_supported_fingerprint_keeps_bare_error(
+    aresponses, client_session, monkeypatch, discovery_info
+):
+    """A supported adapter that fails to answer is not reported as unsupported."""
+    _patch_discovery(monkeypatch, [discovery_info])
+
+    aresponses.add(
+        path_pattern="/dsiot/multireq",
+        method_pattern="POST",
+        response=aresponses.Response(status=404, text="Not Found"),
+    )
+    aresponses.add(
+        path_pattern="/common/basic_info",
+        method_pattern="GET",
+        response=aresponses.Response(status=404, text="Not Found"),
+    )
+    for endpoint in (
+        "/skyfi/common/get_datetime",
+        "/skyfi/common/basic_info",
+        "/skyfi/aircon/get_control_info",
+        "/skyfi/aircon/get_model_info",
+        "/skyfi/aircon/get_sensor_info",
+        "/skyfi/aircon/get_zone_setting",
+    ):
+        aresponses.add(
+            path_pattern=endpoint,
+            method_pattern="GET",
+            response=aresponses.Response(status=404, text="Page Not Found"),
+        )
+
+    with pytest.raises(DaikinException, match="^Empty values\\.$") as exc_info:
+        await DaikinFactory("192.168.127.1", session=client_session)
+
+    assert not isinstance(exc_info.value, DaikinUnsupportedError)
+
+    aresponses.assert_all_requests_matched()
+    aresponses.assert_no_unused_routes()
+
+
+@pytest.mark.asyncio
 async def test_factory_does_not_mask_non_airbase_init_errors(
     client_session, monkeypatch
 ):
@@ -1088,3 +1135,32 @@ def test_extract_ip_port_discovery_error(monkeypatch):
 
     assert device_ip == "livingroom"
     assert port is None
+
+
+@pytest.mark.parametrize(
+    ("device_id", "expected", "discovers"),
+    [
+        ("192.168.1.50", ("192.168.1.50", None), False),
+        ("fe80::1", ("fe80::1", None), False),
+        ("fe80::1%eth0", ("fe80::1%eth0", None), False),
+        ("2001:db8::abcd", ("2001:db8::abcd", None), False),
+        ("[2001:db8::1]", ("[2001:db8::1]", None), False),
+        ("[2001:db8::1]:8080", ("[2001:db8::1]", 8080), False),
+        ("192.168.1.50:8080", ("192.168.1.50", 8080), False),
+        ("livingroom", ("10.0.0.5", 30050), True),
+    ],
+)
+def test_extract_ip_port_never_redirects_an_ip(
+    monkeypatch, device_id, expected, discovers
+):
+    """A spoofed discovery reply must not replace a configured IP address."""
+    calls = []
+
+    def spoofed(name):
+        calls.append(name)
+        return {"ip": "10.0.0.5", "port": "30050", "name": name}
+
+    monkeypatch.setattr("pydaikin.factory.get_name", spoofed)
+
+    assert DaikinFactory._extract_ip_port(device_id) == expected
+    assert bool(calls) is discovers
