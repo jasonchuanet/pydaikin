@@ -101,9 +101,10 @@ async def test_caller_ssl_context_is_never_weakened(make_context):
     assert not device.ssl_context.check_hostname
     assert device.ssl_context.options & ssl.OP_LEGACY_SERVER_CONNECT
     # Some Python builds preload a trust anchor in freshly created contexts.
-    assert device.ssl_context.cert_store_stats() == ssl.SSLContext(
-        ssl.PROTOCOL_TLS_CLIENT
-    ).cert_store_stats()
+    assert (
+        device.ssl_context.cert_store_stats()
+        == ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).cert_store_stats()
+    )
 
 
 PUBLIC_DEFAULT_UUID = "7f6d00c757bf3be0ae52f8668a4fe78e"  # uuid3(OID, "pydaikin")
