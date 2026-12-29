@@ -17,6 +17,8 @@ class DaikinAirBase(DaikinBRP069):
     TARGET_TEMPERATURE_STEP = 1.0
     # Some AirBase units report no shum (see DEFAULTS), so don't require it
     CONTROL_KEYS = ("pow", "mode", "stemp")
+    # Whether AirBase reports the BRP069 limit fields is not known
+    TARGET_TEMPERATURE_LIMIT_KEYS = {}
 
     TRANSLATIONS = dict(
         DaikinBRP069.TRANSLATIONS,
@@ -78,10 +80,12 @@ class DaikinAirBase(DaikinBRP069):
         if self.values.get("model", None) == "NOTSUPPORT":
             self.values["model"] = "Airbase BRP15B61"
 
-    async def _get_resource(self, path: str, params: Optional[dict] = None):
+    async def _get_resource(
+        self, path: str, params: Optional[dict] = None, *, strict: bool = False
+    ):
         """Make the http request."""
         path = f"skyfi/{path}"
-        return await super()._get_resource(path, params)
+        return await super()._get_resource(path, params, strict=strict)
 
     @property
     def support_away_mode(self):

@@ -941,6 +941,104 @@ async def test_null_outdoor_temp(aresponses, client_session):
 
 
 @pytest.mark.asyncio
+async def test_null_instantaneous_power(aresponses, client_session):
+    """The power leaf may be null; it must not fail the status update."""
+    mock_response = {
+        "responses": [
+            {
+                "fr": "/dsiot/edge/adr_0100.dgc_status",
+                "pc": {
+                    "pn": "dgc_status",
+                    "pch": [
+                        {
+                            "pn": "e_1002",
+                            "pch": [
+                                {"pn": "e_A002", "pch": [{"pn": "p_01", "pv": "01"}]},
+                                {
+                                    "pn": "e_3001",
+                                    "pch": [
+                                        {"pn": "p_01", "pv": "0200"},
+                                        {"pn": "p_02", "pv": "32"},
+                                        {"pn": "p_09", "pv": "0A00"},
+                                        {"pn": "p_05", "pv": "000000"},
+                                        {"pn": "p_06", "pv": "000000"},
+                                    ],
+                                },
+                                {
+                                    "pn": "e_A00B",
+                                    "pch": [
+                                        {"pn": "p_01", "pv": "18"},
+                                        {"pn": "p_02", "pv": "3c"},
+                                    ],
+                                },
+                            ],
+                        }
+                    ],
+                },
+                "rsc": 2000,
+            },
+            {
+                "fr": "/dsiot/edge/adr_0200.dgc_status",
+                "pc": {
+                    "pn": "dgc_status",
+                    "pch": [
+                        {
+                            "pn": "e_1003",
+                            "pch": [
+                                {
+                                    "pn": "e_A00D",
+                                    "pch": [{"pn": "p_01", "pv": "2200"}],
+                                },
+                                {
+                                    "pn": "e_A005",
+                                    "pch": [{"pn": "p_01", "pv": None}],
+                                },
+                            ],
+                        }
+                    ],
+                },
+                "rsc": 2000,
+            },
+            {
+                "fr": "/dsiot/edge/adr_0100.i_power.week_power",
+                "pc": {
+                    "pn": "week_power",
+                    "pch": [
+                        {"pn": "today_runtime", "pv": "0"},
+                        {"pn": "datas", "pv": [0, 0, 0, 0, 0, 0, 0]},
+                    ],
+                },
+                "rsc": 2000,
+            },
+            {
+                "fr": "/dsiot/edge.adp_i",
+                "pc": {"pn": "adp_i", "pch": [{"pn": "mac", "pv": "112233445566"}]},
+                "rsc": 2000,
+            },
+        ]
+    }
+
+    aresponses.add(
+        path_pattern="/dsiot/multireq",
+        method_pattern="POST",
+        response=aresponses.Response(
+            status=200,
+            text=json.dumps(mock_response),
+            headers={"Content-Type": "application/json"},
+        ),
+    )
+
+    device = DaikinBRP084("ip", session=client_session)
+    await device.init()
+
+    assert device.values.get("otemp") == "17.0"
+    assert device.values.get("htemp") == "24.0"
+    assert device.support_instantaneous_power_consumption is False
+    assert device.instantaneous_power_consumption is None
+    assert "cmp_temp" not in device.values
+
+
+@pytest.mark.asyncio
 async def test_firmware_version_extraction(aresponses, client_session):
     """Test that firmware version is extracted from adapter info."""
     mock_response = {
@@ -1880,7 +1978,7 @@ async def test_update_status_auto_mode_missing_temp_setpoint(
     assert device.values['stemp'] == '--'
     assert device.values['f_rate'] == 'auto'
     assert device.values['f_dir'] == 'off'
-    assert device.values['htemp'] == '23.0'
+    assert device.values["htemp"] == "23.5"
     assert device.values['hhum'] == '55'
     assert device.values['otemp'] == '--'
     assert device.values['mac'] == '112233445566'
@@ -2006,7 +2104,6 @@ def test_handle_temperature_setting_unsupported_mode():
 @pytest.mark.parametrize(
     'method, args, message',
     [
-        ('set_streamer', ('on',), "Streamer mode not supported"),
         ('set_holiday', ('on',), "Holiday mode not supported"),
         ('set_advanced_mode', ('streamer', 'on'), "not supported"),
     ],
@@ -2051,8 +2148,12 @@ async def test_get_resource_http_error(aresponses, client_session):
         await device._get_resource("")
 
 
-def _indoor_temp_response(pv):
+def _indoor_temp_response(pv, **points):
     """Build a minimal dgc_status response carrying the indoor temperature."""
+    points = [
+        {"pn": pn, **(value if isinstance(value, dict) else {"pv": value})}
+        for pn, value in {"p_01": pv, **points}.items()
+    ]
     return {
         "responses": [
             {
@@ -2065,7 +2166,7 @@ def _indoor_temp_response(pv):
                             "pch": [
                                 {
                                     "pn": "e_A00B",
-                                    "pch": [{"pn": "p_01", "pv": pv}],
+                                    "pch": points,
                                 }
                             ],
                         }
@@ -2074,6 +2175,80 @@ def _indoor_temp_response(pv):
             }
         ]
     }
+
+
+_P05_MD = {"pt": "b", "st": 245, "mi": "C0FF", "mx": "BF00"}
+
+
+@pytest.mark.parametrize(
+    "response, expected",
+    [
+        # The readings from #197: p_01 is p_05 rounded down
+        (_indoor_temp_response("1D", p_05="3B00"), "29.5"),
+        (_indoor_temp_response("1F", p_05="3E00"), "31.0"),
+        (_indoor_temp_response("1E", p_05="3C00"), "30.0"),
+        (_indoor_temp_response("1D", p_05="3A00"), "29.0"),
+        # p_06 can differ from p_05 (firmware 3.15.0, #156) and is not read
+        (_indoor_temp_response("1C", p_05="3900", p_06="3800"), "28.5"),
+        # p_01 is null on some units while p_05 still reports (#167)
+        (_indoor_temp_response(None, p_05="3B00"), "29.5"),
+        # No p_05: keep the whole degree
+        (_indoor_temp_response("1D"), "29.0"),
+        (_indoor_temp_response("1D", p_05=None), "29.0"),
+        # p_01 is not p_05 rounded down: keep the whole degree
+        (_indoor_temp_response("1D", p_05="0000"), "29.0"),
+        (_indoor_temp_response("1D", p_05="3C00"), "29.0"),
+        (_indoor_temp_response("1D", p_05="3900"), "29.0"),
+        # A malformed p_05 never breaks the p_01 reading
+        (_indoor_temp_response("1D", p_05="ZZZZ"), "29.0"),
+        (_indoor_temp_response("1D", p_05="3B0"), "29.0"),
+        (_indoor_temp_response("1D", p_05=""), "29.0"),
+        (_indoor_temp_response("1D", p_05="3B"), "29.0"),
+        (_indoor_temp_response("1D", p_05="3B0000"), "29.0"),
+        (_indoor_temp_response("1D", p_05="3B  "), "29.0"),
+        (_indoor_temp_response("1D", p_05=123), "29.0"),
+        (_indoor_temp_response(None, p_05="ZZZZ"), "--"),
+        (_indoor_temp_response(None, p_05="3B0"), "--"),
+        (_indoor_temp_response(None, p_05=""), "--"),
+        (_indoor_temp_response(None, p_05="3B"), "--"),
+        (_indoor_temp_response(None, p_05="3B  "), "--"),
+        (_indoor_temp_response(None, p_05=123), "--"),
+        (_indoor_temp_response(None), "--"),
+        (_indoor_temp_response(None, p_05=None), "--"),
+        # p_05 without a pv never breaks the status read
+        (_indoor_temp_response("1D", p_05={}), "29.0"),
+        (_indoor_temp_response(None, p_05={}), "--"),
+        # The device reports the range of p_05 (#197: -32 to 95.5 °C)
+        (_indoor_temp_response(None, p_05={"pv": "3B00", "md": _P05_MD}), "29.5"),
+        (_indoor_temp_response("1D", p_05={"pv": "3B00", "md": _P05_MD}), "29.5"),
+        (_indoor_temp_response(None, p_05={"pv": "C0FF", "md": _P05_MD}), "-32.0"),
+        (_indoor_temp_response(None, p_05={"pv": "BF00", "md": _P05_MD}), "95.5"),
+        (_indoor_temp_response(None, p_05={"pv": "BFFF", "md": _P05_MD}), "--"),
+        (_indoor_temp_response(None, p_05={"pv": "C000", "md": _P05_MD}), "--"),
+        (_indoor_temp_response(None, p_05={"pv": "FF7F", "md": _P05_MD}), "--"),
+        # Contradictory limits (mi above mx) leave no valid range
+        (
+            _indoor_temp_response(
+                "1D", p_05={"pv": "3B00", "md": {"mi": "BF00", "mx": "C0FF"}}
+            ),
+            "29.0",
+        ),
+        (
+            _indoor_temp_response(
+                None, p_05={"pv": "3B00", "md": {"mi": "BF00", "mx": "C0FF"}}
+            ),
+            "--",
+        ),
+        # Unusable range metadata is ignored
+        (_indoor_temp_response(None, p_05={"pv": "3B00", "md": None}), "29.5"),
+        (_indoor_temp_response(None, p_05={"pv": "3B00", "md": {"mi": "ZZ"}}), "29.5"),
+        ({"responses": []}, "--"),
+    ],
+)
+def test_indoor_temp_prefers_half_degrees(response, expected):
+    """Indoor temperature uses e_A00B/p_05 when it agrees with p_01."""
+    device = DaikinBRP084("127.0.0.1", session=MagicMock())
+    assert device._indoor_temp(response) == expected
 
 
 @pytest.mark.parametrize(
@@ -2645,6 +2820,12 @@ async def test_runtime_poll_forgets_readings_but_not_support(
     assert device.idu_delta_d_command == 9
     assert device.instantaneous_power_consumption == 250
 
+    watts["pch"][0]["pv"] = None
+    await device.update_status()
+    assert device.support_instantaneous_power_consumption
+    assert device.instantaneous_power_consumption is None
+    assert "cmp_temp" not in device.values
+
     runtime["pch"] = []
     flags["pch"][0]["pv"] = "00"
     power = watts["pch"].pop()
@@ -2963,3 +3144,264 @@ async def test_write_is_not_retried(no_retry_wait):
     with pytest.raises(TimeoutError):
         await device.set({"mode": "cool"})
     assert device._get_resource.await_count == 1
+
+
+# --- JP DSIOT firmware 3.x (reg=jp, adp_kind=4) ---------------------------
+# Fixtures trimmed from live captures of a JP 8F81 (firmware 3_18_0, cool
+# mode) and a JP B381 (firmware 3_8_0), both reporting humidity/special
+# leaves the EU BRP084 fixtures do not.
+
+
+def _jp_indoor_response(e_3001, e_3003=None):
+    """Build a multireq response with e_3001/e_3003 leaves under e_1002."""
+    children = [
+        {"pn": "e_A002", "pch": [{"pn": "p_01", "pv": "01"}]},
+        {"pn": "e_3001", "pch": e_3001},
+    ]
+    if e_3003 is not None:
+        children.append({"pn": "e_3003", "pch": e_3003})
+    return {
+        "responses": [
+            {
+                "fr": "/dsiot/edge/adr_0100.dgc_status",
+                "pc": {"pn": "dgc_status", "pch": [{"pn": "e_1002", "pch": children}]},
+            }
+        ]
+    }
+
+
+def test_jp_humidity_percentage_read():
+    """JP 8F81 cool humidity: flag 01 + value count x md.st -> percentage."""
+    device = DaikinBRP084('127.0.0.1', session=MagicMock())
+    response = _jp_indoor_response(
+        [
+            {"pn": "p_01", "pv": "0200"},
+            {"pn": "p_02", "pv": "2E"},
+            {"pn": "p_09", "pv": "0A00"},
+            {"pn": "p_05", "pv": "000000"},
+            {
+                "pn": "p_0B",
+                "pv": "0A",
+                "md": {"pt": "b", "st": 5, "mi": "0A", "mx": "0C"},
+            },
+            {"pn": "p_0C", "pv": "01"},
+        ]
+    )
+    settings = device._parse_mode_settings(response, "cool")
+    assert settings["shum"] == 50.0
+    assert "cool" in device._humidity_modes
+    assert device._humidity_steps["cool"] == 5
+
+
+def test_jp_humidity_off_flag_has_no_target():
+    """Flag 00 keeps support (key present) but reports no numeric target."""
+    device = DaikinBRP084('127.0.0.1', session=MagicMock())
+    response = _jp_indoor_response(
+        [
+            {"pn": "p_01", "pv": "0200"},
+            {"pn": "p_02", "pv": "2E"},
+            {"pn": "p_09", "pv": "0A00"},
+            {"pn": "p_05", "pv": "000000"},
+            {"pn": "p_0B", "pv": "0A", "md": {"pt": "b", "st": 5}},
+            {"pn": "p_0C", "pv": "00"},
+        ]
+    )
+    settings = device._parse_mode_settings(response, "cool")
+    assert "shum" in settings
+    assert settings["shum"] is None
+
+
+def test_jp_humidity_absent_on_b381():
+    """B381 reports no humidity leaf pair -> no shum key at all."""
+    device = DaikinBRP084('127.0.0.1', session=MagicMock())
+    response = _jp_indoor_response(
+        [
+            {"pn": "p_01", "pv": "0200"},
+            {"pn": "p_02", "pv": "2A"},
+            {"pn": "p_09", "pv": "0300"},
+            {"pn": "p_05", "pv": "01000000"},
+        ]
+    )
+    assert "shum" not in device._parse_mode_settings(response, "cool")
+
+
+def test_handle_humidity_setting_writes_flag_and_value():
+    """Percentage writes flag 01 plus the encoded count; None writes off."""
+    device = DaikinBRP084('127.0.0.1', session=MagicMock())
+    device.values.update({'mode': 'cool'})
+    device._humidity_modes.add('cool')
+    device._humidity_steps['cool'] = 5
+
+    requests = []
+    device._handle_humidity_setting({'shum': 55.0}, requests)
+    assert [(r.name, r.value) for r in requests] == [('p_0C', '01'), ('p_0B', '0B')]
+
+    requests = []
+    device._handle_humidity_setting({'shum': None}, requests)
+    assert [(r.name, r.value) for r in requests] == [('p_0C', '00')]
+
+    # Modes never seen with a humidity pair are left alone.
+    device.values.update({'mode': 'fan'})
+    requests = []
+    device._handle_humidity_setting({'shum': 50.0}, requests)
+    assert requests == []
+
+
+def test_jp_special_mode_toggles():
+    """Streamer/heat_plus/laundry map to their indoor e_3003 leaves."""
+    device = DaikinBRP084('127.0.0.1', session=MagicMock())
+    requests = []
+    device._handle_feature_toggles(
+        {'streamer': 'on', 'heat_plus': 'on', 'laundry': '01'}, requests
+    )
+    by_name = {r.name: r.value for r in requests}
+    assert by_name == {'p_20': '01', 'p_1C': '01', 'p_25': '01'}
+    assert all(r.path == ['e_1002', 'e_3003'] for r in requests)
+
+
+def test_jp_special_modes_extracted_and_model_guarded():
+    """8F81 reports streamer/heat_plus/laundry; B381 lacks heat_plus/laundry."""
+    device = DaikinBRP084('127.0.0.1', session=MagicMock())
+    device.values['mode'] = 'cool'
+    device._extract_optional_readings(
+        _jp_indoor_response(
+            [{"pn": "p_01", "pv": "0200"}],
+            e_3003=[
+                {"pn": "p_20", "pv": "01"},
+                {"pn": "p_1C", "pv": "01"},
+                {"pn": "p_25", "pv": "00"},
+            ],
+        )
+    )
+    assert device.support_streamer_mode is True
+    assert device.streamer_mode == 'on'
+    assert device.support_heat_plus_mode is True
+    assert device.heat_plus_mode == 'on'
+    assert device.support_laundry_mode is True
+    assert device.laundry_mode == 'off'
+
+    b381 = DaikinBRP084('127.0.0.1', session=MagicMock())
+    b381.values['mode'] = 'cool'
+    b381._extract_optional_readings(
+        _jp_indoor_response(
+            [{"pn": "p_01", "pv": "0200"}],
+            e_3003=[{"pn": "p_20", "pv": "01"}],
+        )
+    )
+    assert b381.support_streamer_mode is True
+    assert b381.support_heat_plus_mode is False
+    assert b381.heat_plus_mode is None
+    assert b381.support_laundry_mode is False
+
+
+@pytest.mark.asyncio
+async def test_set_streamer_delegates_to_set():
+    """set_streamer now writes through the toggle path instead of logging."""
+    device = DaikinBRP084('127.0.0.1', session=MagicMock())
+    device.set = AsyncMock()
+    await device.set_streamer('on')
+    device.set.assert_awaited_once_with({'streamer': 'on'})
+
+
+def test_jp_humidity_falls_back_to_remembered_mode_when_off():
+    """A powered-off unit still reports humidity support via its last mode."""
+    device = DaikinBRP084('127.0.0.1', session=MagicMock())
+    device._last_mode = 'cool'
+    response = _jp_indoor_response(
+        [
+            {"pn": "p_01", "pv": "0200"},
+            {"pn": "p_02", "pv": "2E"},
+            {"pn": "p_09", "pv": "0A00"},
+            {"pn": "p_05", "pv": "000000"},
+            {"pn": "p_0B", "pv": "0A", "md": {"pt": "b", "st": 5}},
+            {"pn": "p_0C", "pv": "01"},
+        ]
+    )
+    settings = device._parse_mode_settings(response, "off")
+    assert settings["shum"] == 50.0
+
+
+def test_jp_humidity_write_acknowledgement_keeps_step():
+    """A write acknowledgement (no md) must not clobber the learned step."""
+    device = DaikinBRP084('127.0.0.1', session=MagicMock())
+    full = _jp_indoor_response(
+        [
+            {"pn": "p_01", "pv": "0200"},
+            {"pn": "p_02", "pv": "2E"},
+            {"pn": "p_09", "pv": "0A00"},
+            {"pn": "p_05", "pv": "000000"},
+            {"pn": "p_0B", "pv": "0B", "md": {"pt": "b", "st": 5}},
+            {"pn": "p_0C", "pv": "01"},
+        ]
+    )
+    assert device._parse_mode_settings(full, "cool")["shum"] == 55.0
+    # Acknowledgement-shaped response: same leaves, no md block.
+    ack = _jp_indoor_response(
+        [
+            {"pn": "p_01", "pv": "0200"},
+            {"pn": "p_0B", "pv": "0B"},
+            {"pn": "p_0C", "pv": "01"},
+        ]
+    )
+    assert device._parse_mode_settings(ack, "cool")["shum"] == 55.0
+
+
+@pytest.mark.parametrize(
+    "step, expected",
+    [
+        (5, 5),
+        ("5", 5),
+        (245, 0.5),
+        (0, 1),
+        (16, 1),
+        (None, 1),
+        ("abc", 1),
+        (-1, 1),
+        (256, 1),
+    ],
+)
+def test_decode_step(step, expected):
+    """md.st decodes as low nibble x 10**high nibble; bad input defaults to 1."""
+    assert DaikinBRP084.decode_step(step) == expected
+
+
+def test_jp_humidity_malformed_value_returns_none():
+    """A non-hex humidity value leaf decodes to no target instead of raising."""
+    device = DaikinBRP084('127.0.0.1', session=MagicMock())
+    response = _jp_indoor_response(
+        [
+            {"pn": "p_01", "pv": "0200"},
+            {"pn": "p_0B", "pv": "zz", "md": {"pt": "b", "st": 5}},
+            {"pn": "p_0C", "pv": "01"},
+        ]
+    )
+    assert device._parse_humidity(response, "cool") is None
+
+
+def test_find_md_st_unknown_resource_returns_empty():
+    """No matching fr entry (or empty walk) yields an empty step string."""
+    assert DaikinBRP084._find_md_st({"responses": []}, ["/x", "a"]) == ""
+    assert DaikinBRP084._walk_md_st([], []) == ""
+
+
+def test_handle_humidity_setting_ignores_non_numeric_target():
+    """Named humidity settings are read-only; strings write nothing."""
+    device = DaikinBRP084('127.0.0.1', session=MagicMock())
+    device.values.update({'mode': 'cool'})
+    device._humidity_modes.add('cool')
+    requests = []
+    device._handle_humidity_setting({'shum': 'auto'}, requests)
+    assert requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "method, key",
+    [("set_heat_plus_mode", "heat_plus"), ("set_laundry_mode", "laundry")],
+)
+async def test_jp_toggle_setters_delegate_to_set(method, key):
+    """Heat Plus and laundry setters go through the toggle write path."""
+    device = DaikinBRP084('127.0.0.1', session=MagicMock())
+    device.set = AsyncMock()
+    await getattr(device, method)('on')
+    device.set.assert_awaited_once_with({key: 'on'})
