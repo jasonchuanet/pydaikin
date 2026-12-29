@@ -8,7 +8,7 @@
   "iot_class": "local_polling",
   "issue_tracker": "https://github.com/jasonchuanet/pydaikin/issues",
   "loggers": ["pydaikin"],
-  "requirements": ["pydaikin @ git+https://github.com/jasonchuanet/pydaikin.git@fa45b842936bbc70a509e17279814c5f4568a419"],
-  "version": "2026.8.3.5",
+  "requirements": ["pydaikin @ git+https://github.com/jasonchuanet/pydaikin.git@8d716ee448b9b9977908a64277a0b4d4d5e25e8c"],
+  "version": "2026.8.3.6",
   "zeroconf": ["_dkapi._tcp.local."]
 }
